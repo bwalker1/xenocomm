@@ -1,6 +1,7 @@
 import math
 import os
 import random
+from pathlib import Path
 from typing import Any
 
 import anndata as ad
@@ -121,7 +122,7 @@ class XenocommModel:
         mean_ligand: np.ndarray,
         human_ligands: tuple[str, ...] | list[str] | None = None,
         *,
-        receptor_target_mode: str = "learned",
+        receptor_target_mode: str = "learned_dense",
         training_seed: int = 0,
         posterior_seed: int = 1,
         batch_size: int = 1024,
@@ -146,14 +147,20 @@ class XenocommModel:
             receptor_target_matrix, dtype=np.float32
         )
         self.mean_ligand_np = np.asarray(mean_ligand, dtype=np.float32)
-        if receptor_target_mode not in {"learned", "fixed"}:
-            raise ValueError("receptor_target_mode must be learned or fixed")
+        if receptor_target_mode == "fixed_database":
+            receptor_target_mode = "fixed"
+        if receptor_target_mode not in {"learned_dense", "learned", "fixed"}:
+            raise ValueError(
+                "receptor_target_mode must be 'learned_dense', 'learned', or 'fixed'"
+            )
         if self.receptor_target_matrix_np.shape != (
             len(self.receptors),
             len(self.targets),
         ):
             raise ValueError("receptor_target_matrix has an incompatible shape")
-        if np.any(self.receptor_target_matrix_np.sum(axis=1) == 0):
+        if receptor_target_mode != "learned_dense" and np.any(
+            self.receptor_target_matrix_np.sum(axis=1) == 0
+        ):
             raise ValueError("Every receptor must have a database target")
 
         self.receptor_target_mode = receptor_target_mode
@@ -245,7 +252,13 @@ class XenocommModel:
             name="sigma_alpha",
             trainable=True,
         )
-        if self.receptor_target_mode == "learned":
+        if self.receptor_target_mode == "learned_dense":
+            gamma_initial = tf.random.stateless_normal(
+                (n_receptors, n_targets),
+                seed=_seed_pair(self.training_seed, 1),
+                stddev=0.1,
+            )
+        elif self.receptor_target_mode == "learned":
             gamma_initial = (
                 tf.random.stateless_normal(
                     (n_receptors, n_targets),
@@ -263,7 +276,7 @@ class XenocommModel:
         gamma = tf.Variable(
             gamma_initial,
             name="gamma",
-            trainable=self.receptor_target_mode == "learned",
+            trainable=self.receptor_target_mode in {"learned_dense", "learned"},
         )
         beta = tfp.util.TransformedVariable(
             tf.ones([n_receptors], dtype=tf.float32),
@@ -289,7 +302,9 @@ class XenocommModel:
             return receptor_binding / (1 + receptor_binding)
 
         def target_map(receptor_binding, gamma_value, mu_target_value):
-            gamma_squared = tf.square(gamma_value) * receptor_target_matrix
+            gamma_squared = tf.square(gamma_value)
+            if self.receptor_target_mode == "learned":
+                gamma_squared = gamma_squared * receptor_target_matrix
             denominator = tf.reduce_sum(gamma_squared, axis=1, keepdims=True)
             effective_gamma = gamma_squared / tf.clip_by_value(denominator, 1e-6, 1.0)
             return (
@@ -455,7 +470,7 @@ class XenocommModel:
 
         def regularization_loss():
             result = tf.constant(0.0, dtype=tf.float32)
-            if self.receptor_target_mode == "learned":
+            if self.receptor_target_mode in {"learned_dense", "learned"}:
                 result += self.gamma_l2 * tf.reduce_sum(
                     tf.square(self._var_dict["gamma"])
                 )
@@ -674,6 +689,57 @@ class XenocommModel:
 
     def get_parameters(self) -> dict[str, np.ndarray]:
         return {
-            name: np.asarray(self._var_dict[name])
-            for name in ("alpha", "beta", "gamma")
+            name: np.asarray(variable) for name, variable in self._var_dict.items()
         }
+
+    def effective_receptor_target_weights(self) -> np.ndarray:
+        weights = np.square(np.asarray(self._var_dict["gamma"], dtype=np.float32))
+        if self.receptor_target_mode == "learned":
+            weights = weights * self.receptor_target_matrix_np
+        denominator = np.sum(weights, axis=1, keepdims=True)
+        return weights / np.clip(denominator, 1e-6, 1.0)
+
+    def save_state(self, path: str | Path) -> None:
+        if self._surrogate_posterior is None:
+            raise ValueError("Cannot save state before training")
+        model_names = sorted(self._var_dict)
+        surrogate_vars = list(self._surrogate_posterior.trainable_variables)
+        payload: dict[str, np.ndarray] = {
+            "ligands": np.asarray(self.ligands, dtype=str),
+            "human_ligands": np.asarray(self.human_ligands, dtype=str),
+            "receptors": np.asarray(self.receptors, dtype=str),
+            "targets": np.asarray(self.targets, dtype=str),
+            "mean_ligand": np.asarray(self.mean_ligand_np, dtype=np.float32),
+            "ligand_receptor_matrix": np.asarray(
+                self.ligand_receptor_matrix_np, dtype=np.uint8
+            ),
+            "receptor_target_matrix": np.asarray(
+                self.receptor_target_matrix_np, dtype=np.uint8
+            ),
+            "effective_receptor_target_weights": self.effective_receptor_target_weights(),
+            "receptor_gain_cap": np.array(self.receptor_gain_cap, dtype=np.float64),
+            "model_variable_names": np.asarray(model_names, dtype=str),
+            "surrogate_variable_names": np.asarray(
+                [variable.name for variable in surrogate_vars], dtype=str
+            ),
+        }
+        for index, name in enumerate(model_names):
+            payload[f"model_variable_{index:03d}"] = np.asarray(self._var_dict[name])
+        for index, variable in enumerate(surrogate_vars):
+            payload[f"surrogate_variable_{index:03d}"] = np.asarray(variable)
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(destination, **payload)
+
+    def load_state(self, path: str | Path) -> None:
+        self.build_model()
+        self._build_surrogate_posterior()
+        with np.load(path, allow_pickle=False) as state:
+            if "mean_ligand" in state:
+                self.mean_ligand_np = np.asarray(state["mean_ligand"], dtype=np.float32)
+            for index, name in enumerate(state["model_variable_names"].tolist()):
+                self._var_dict[name].assign(state[f"model_variable_{index:03d}"])
+            for index, variable in enumerate(
+                self._surrogate_posterior.trainable_variables
+            ):
+                variable.assign(state[f"surrogate_variable_{index:03d}"])

@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -121,6 +122,117 @@ def species_dotplot_data(
             result["size"].append(_fraction_expressed(adata, expression_gene))
             result["color"].append(float(model.mean_ligand_np[row, index]))
     return result
+
+
+def load_checkpoint(
+    path: str | Path,
+    posterior_path: str | Path | None = None,
+):
+    """Load saved model arrays, posterior samples, and parameters from checkpoints."""
+    target = Path(path)
+    if target.is_dir():
+        state_path = target / "state.npz"
+        if posterior_path is None:
+            candidate = target / "posterior_samples.npz"
+            if candidate.is_file():
+                posterior_path = candidate
+    else:
+        state_path = target
+
+    with np.load(state_path, allow_pickle=False) as state:
+        ligands = tuple(str(value) for value in state["ligands"])
+        human_ligands = (
+            tuple(str(value) for value in state["human_ligands"])
+            if "human_ligands" in state
+            else ligands
+        )
+        model = SimpleNamespace(
+            ligands=ligands,
+            human_ligands=human_ligands,
+            receptors=tuple(str(value) for value in state["receptors"]),
+            targets=tuple(str(value) for value in state["targets"]),
+            mean_ligand_np=np.asarray(state["mean_ligand"], dtype=np.float32),
+            ligand_receptor_matrix_np=np.asarray(
+                state["ligand_receptor_matrix"], dtype=np.float32
+            ),
+            receptor_target_matrix_np=np.asarray(
+                state["receptor_target_matrix"], dtype=np.float32
+            ),
+        )
+        variable_names = [str(value) for value in state["model_variable_names"]]
+        parameters = {
+            name: np.asarray(state[f"model_variable_{index:03d}"])
+            for index, name in enumerate(variable_names)
+        }
+
+    samples: dict[str, np.ndarray] | None = None
+    if posterior_path is not None:
+        with np.load(posterior_path, allow_pickle=False) as posterior:
+            samples = {
+                key: np.asarray(posterior[key])
+                for key in posterior.files
+                if not key.startswith("_")
+            }
+    return model, samples, parameters
+
+
+def load_network(path: str | Path) -> dict[str, object]:
+    """Load a precomputed ligand-receptor-target network archive (.npz)."""
+    with np.load(path, allow_pickle=False) as data:
+        ligands = tuple(str(value) for value in data["ligands"])
+        human_ligands = (
+            tuple(str(value) for value in data["human_ligands"])
+            if "human_ligands" in data
+            else ligands
+        )
+        return {
+            "ligands": ligands,
+            "human_ligands": human_ligands,
+            "receptors": tuple(str(value) for value in data["receptors"]),
+            "targets": tuple(str(value) for value in data["targets"]),
+            "ligand_receptor_matrix": np.asarray(
+                data["ligand_receptor_matrix"], dtype=np.uint8
+            ),
+            "receptor_target_matrix": np.asarray(
+                data["receptor_target_matrix"], dtype=np.uint8
+            ),
+        }
+
+
+def stratified_split(
+    obs: pd.DataFrame,
+    size: int,
+    seed: int,
+    columns: Sequence[str] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Split row indices into training and held-out validation sets."""
+    if columns:
+        strata = (
+            obs.loc[:, list(columns)]
+            .astype("string")
+            .fillna("<NA>")
+            .agg("\x1f".join, axis=1)
+        )
+    else:
+        strata = pd.Series("all", index=obs.index, dtype="string")
+    counts = strata.value_counts().sort_index()
+    exact = counts.to_numpy(dtype=float) * size / len(obs)
+    quotas = np.floor(exact).astype(int)
+    quotas[np.argsort(-(exact - quotas), kind="stable")[: size - quotas.sum()]] += 1
+    rng = np.random.RandomState(seed)
+    held_out = np.concatenate(
+        [
+            rng.choice(
+                np.flatnonzero(strata.to_numpy() == label),
+                int(quota),
+                replace=False,
+            )
+            for label, quota in zip(counts.index, quotas, strict=True)
+        ]
+    )
+    rng.shuffle(held_out)
+    training = np.setdiff1d(np.arange(len(obs)), held_out)
+    return training, held_out
 
 
 def load_staged_model(path: str | Path):

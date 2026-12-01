@@ -23,15 +23,21 @@ def _counterfactuals(samples, mean_ligand, ligand_receptor_matrix, sensitivity):
     delta_h = np.empty_like(alpha_human)
     delta_mouse = np.empty_like(alpha_mouse)
     for index, edges in enumerate(ligand_receptor_matrix):
-        human_contribution = human_ligand[:, index, None] * edges * receptor_multiplier
-        mouse_contribution = mouse_ligand[:, index, None] * edges * receptor_multiplier
-        without_human = total_binding - human_contribution
-        without_mouse = total_binding - mouse_contribution
+        connected = np.flatnonzero(edges)
+        if connected.size == 0:
+            delta_h[:, index] = 0.0
+            delta_mouse[:, index] = 0.0
+            continue
+        weights = edges[connected] * receptor_multiplier[:, connected]
+        base_binding = total_binding[:, connected]
+        base_activation = total_activation[:, connected]
+        without_human = base_binding - human_ligand[:, index, None] * weights
+        without_mouse = base_binding - mouse_ligand[:, index, None] * weights
         delta_h[:, index] = np.sum(
-            total_activation - without_human / (1 + without_human), axis=1
+            base_activation - without_human / (1 + without_human), axis=1
         )
         delta_mouse[:, index] = np.sum(
-            total_activation - without_mouse / (1 + without_mouse), axis=1
+            base_activation - without_mouse / (1 + without_mouse), axis=1
         )
     return delta_h, delta_mouse
 

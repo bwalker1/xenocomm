@@ -1,27 +1,22 @@
-# Xenocomm
+# XenoComm
 
-Xenocomm identifies human-to-mouse signaling in xenograft single-cell RNA-seq
+XenoComm identifies human-to-mouse signaling in xenograft single-cell RNA-seq
 data using a Bayesian model of ligand abundance, receptor expression, and
 downstream target programs.
 
 ## Installation
 
-Use Python 3.11 or 3.12. From the repository root:
+Use Python 3.11 or later. From the repository root:
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install . jupyterlab
 ```
 
-On Windows, activate with `.venv\Scripts\activate` instead. The package requires
-Python 3.11 or newer.
+On Windows, activate with `.venv\Scripts\activate` instead.
 
-For NVIDIA GPU support on Linux or WSL2, install `'.[gpu]'` instead of `.`.
-
-The CellChat/LIANA comparison also needs R, with `R` and `Rscript` on `PATH`
-before installing its dependencies.
+The full setup includes XenoComm and the Python dependencies for the
+CellChat/LIANA comparison. Put `R` and `Rscript` on `PATH` before installing.
 
 On Ubuntu 24.04, install R and the native build dependencies first:
 
@@ -33,59 +28,73 @@ sudo apt-get install -y python3-dev r-base r-base-dev build-essential gfortran c
   libharfbuzz-dev libfribidi-dev libglpk-dev
 ```
 
-Then, in the activated Python environment, configure a writable R library and
-install the comparison packages:
+In the activated environment on Linux, configure R and a writable R library,
+then install the Python dependencies and CellChat:
 
 ```bash
 export R_HOME="$(R RHOME)"
+export LD_LIBRARY_PATH="$R_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export R_LIBS_USER="$VIRTUAL_ENV/lib/R/library"
 mkdir -p "$R_LIBS_USER"
+python -m pip install --upgrade pip
 python -m pip install '.[comparison]'
 Rscript scripts/install_cellchat.R
 ```
 
-Set these two environment variables again when starting a new shell to run the
+Set the R environment variables again when starting a new shell to run the
 comparison notebook. Other operating systems need equivalent R development
 tools and native libraries.
 
-This installs LIANA 1.7.3 and CellChat 2.2.0.9001. Use `'.[gpu,comparison]'`
-for the comparison with GPU support.
+This installs LIANA 1.7.3 and CellChat 2.2.0.9001. For NVIDIA GPU support on
+Linux or WSL2, use `'.[gpu,comparison]'` instead of `'.[comparison]'`.
+
+To install only the `xenocomm` Python package without the R/comparison
+dependencies, run `python -m pip install .` (or `python -m pip install '.[gpu]'`
+for GPU support).
 
 ## Data and notebooks
 
-Download the [PDX data](https://www.dropbox.com/scl/fi/h05y4ythaoucsnvwjb92b/xenocomm-data-melanoma-pdx-10k.tar.gz?rlkey=4pq8309x914x615yxh7x9rs4x&dl=1)
-and extract `adata_human.h5ad` and `adata_mouse.h5ad` into
-`notebooks/data/melanoma_pdx_10k/`. The archive contains 10,000 cells per
-species. All PDX analyses use these distributed files; the 10x data and
-interaction databases download automatically.
-The notebooks start from raw counts and compute expression preprocessing themselves.
+Download `xenocomm-core.tar.gz` and optionally `xenocomm-mixture-checkpoints.tar.gz`
+from the [XenoComm reproduction data record](https://zenodo.org/records/24630750).
 
-Launch the notebooks from the repository root:
+The archives already contain a leading `notebooks/` path. Strip that component
+when extracting into `reproduction-data/` at the repository root (the directory
+expected by the notebooks), so `notebooks/` contains only the six notebooks:
 
 ```bash
-python -m jupyterlab notebooks
+mkdir -p reproduction-data
+tar -xzf xenocomm-core.tar.gz -C reproduction-data --strip-components=1
+# Optional full mixture reanalysis; either extraction order works:
+tar -xzf xenocomm-mixture-checkpoints.tar.gz -C reproduction-data --strip-components=1
 ```
 
-| Notebook | Analysis |
-| --- | --- |
-| [pdx.ipynb](notebooks/pdx.ipynb) | PDX ligand, receptor, and target analyses |
-| [10x.ipynb](notebooks/10x.ipynb) | Native 10x human–mouse mixture analysis |
-| [ablation.ipynb](notebooks/ablation.ipynb) | Receptor–target ablation across ten seeds |
-| [bootstrap.ipynb](notebooks/bootstrap.ipynb) | Cell and paired-sample bootstrap stability |
-| [mixtures.ipynb](notebooks/mixtures.ipynb) | PDX and 10x cell-mixture studies |
-| [comparison.ipynb](notebooks/comparison.ipynb) | SI Figure 8 comparison workflow with CellChat and LIANA |
+`xenocomm-core.tar.gz` contains 119 files: eight inputs, saved checkpoints for
+five notebooks, and two summary tables for the mixture figures.
+`xenocomm-mixture-checkpoints.tar.gz` contains 240 files: state and posterior
+arrays for all 120 mixture fits.
 
-Each notebook runs independently. PDX workflows save results under
-`notebooks/outputs/<notebook>_10k/`; `10x.ipynb` uses
-`notebooks/outputs/10x_hgmm/`. The comparison uses five matched sampling seeds,
-100 CellChat bootstrap iterations, and 1,000 LIANA permutations.
+| Notebook | Manuscript figures | Analysis |
+| --- | --- | --- |
+| [pdx.ipynb](notebooks/pdx.ipynb) | Figures 2–3 | Melanoma PDX ligand, receptor, and target analyses |
+| [10x.ipynb](notebooks/10x.ipynb) | Figure 6 | Native 10x human–mouse mixture analysis |
+| [bootstrap.ipynb](notebooks/bootstrap.ipynb) | Figure 5k–m | Cell and paired-sample bootstrap stability |
+| [ablation.ipynb](notebooks/ablation.ipynb) | Supplementary Figure 8 | Receptor–target ablation across ten seeds |
+| [mixtures.ipynb](notebooks/mixtures.ipynb) | Figures 5–6; Supplementary Figure 12 | PDX and 10x source-mixture studies |
+| [comparison.ipynb](notebooks/comparison.ipynb) | Supplementary Figure 14 | Comparison with CellChat and LIANA |
 
-The notebooks fix the manuscript batch sizes at 1,024 mouse cells for PDX and
-687 for 10x, with 4,096 and 687 validation cells respectively. The PDX UMAPs are
-computed from the rebuilt expression using 2,000 variable genes, 30 principal
-components, 15 neighbors, and random seed 0.
+Set `REUSE_CHECKPOINTS` in the first code cell of each notebook:
 
-## Use Xenocomm with your data
+- `True` (default) loads completed fits from saved checkpoints. In
+  `mixtures.ipynb`, the core archive alone plots from the precomputed summary
+  tables, while extracting all 120 checkpoint directories recomputes the
+  summaries from checkpoints.
+- `False` refits models from scratch using the same inputs and writes outputs
+  under `reproduction-data/outputs/`. In `comparison.ipynb`, this runs all five
+  seeds for both comparators, with 100 CellChat bootstraps and 1,000 LIANA
+  permutations per seed. Fresh results may vary across devices and numerical
+  libraries.
+
+## Use XenoComm with your data
 
 When setting up custom human and mouse `AnnData` files, put raw counts in `.X`, gene symbols
 in `var_names`, and Ensembl IDs in `var["gene_id"]` or `var["gene_ids"]`.

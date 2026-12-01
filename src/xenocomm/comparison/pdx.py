@@ -296,9 +296,8 @@ def _aggregate_method_interactions(
             result = base.merge(counts, on="ligand_id", how="left").merge(
                 score_frame, on="ligand_id", how="left"
             )
-            result[["n_interactions", "n_significant", "score"]] = result[
-                ["n_interactions", "n_significant", "score"]
-            ].fillna(0)
+            for col in ("n_interactions", "n_significant", "score"):
+                result[col] = pd.to_numeric(result[col], errors="coerce").fillna(0.0)
             result.insert(0, "method", replicate.method)
             result.insert(1, "biological_sample", replicate.biological_sample)
             result.insert(2, "replicate_seed", replicate.replicate_seed)
